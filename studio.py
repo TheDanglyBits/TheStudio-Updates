@@ -129,7 +129,8 @@ def load_config() -> dict:
 
 def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
     base = os.path.join(STUDIO_DIR, agent_folder)
-    poses, exprs = [], []
+    poses = list()
+    exprs = list()
     p_dir = os.path.join(base, "Poses")
     e_dir = os.path.join(base, "Expressions")
     if os.path.isdir(p_dir):
@@ -143,7 +144,6 @@ def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
             for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
         ])
     return poses, exprs
-
 MODEL_FALLBACK_CHAIN = {
     "qwen2.5-coder:32b": "qwen2.5-coder:14b",
     "qwen2.5-coder:14b": "qwen2.5-coder:7b",
@@ -165,7 +165,7 @@ def ensure_model_installed(model: str):
         return
     try:
         tags = requests.get("http://localhost:11434/api/tags", timeout=5).json()
-        existing = {m.get("name", "") for m in tags.get("models", [])}
+        existing = {m.get("name", "") for m in tags.get("models", list())}
         if model in existing or f"{model}:latest" in existing:
             INSTALLED_MODELS_CACHE.add(model)
             return
@@ -186,18 +186,19 @@ def get_pafir_code_dir() -> str:
     return out_dir
 
 def save_versioned_code_blocks(raw_reply: str) -> list[str]:
-    saved_files = []
-    # Match [FILE: name.gd] followed by ```lang ... ``` OR standalone ```gdscript ... ```
-    file_blocks = list(re.finditer(r"\[FILE:\s*([^\]]+)\]\s*```[a-zA-Z0-9_-]*\s*\n([\s\(\S\)]*?)```", raw_reply, re.IGNORECASE))
-    if not file_blocks:
+    saved_files = list()
+    file_blocks = list()
+    tagged = list(re.finditer(r"\[FILE:\s*([^\]]+)\]\s*```[a-zA-Z0-9_-]*\s*\n([\s\(\S\)]*?)```", raw_reply, re.IGNORECASE))
+    if tagged:
+        for m in tagged:
+            file_blocks.append((m.group(1).strip(), m.group(2).strip()))
+    else:
         raw_code = list(re.finditer(r"```(gdscript|gd|python|py)\s*\n([\s\(\S\)]*?)```", raw_reply, re.IGNORECASE))
         for idx, m in enumerate(raw_code, 1):
             ext = ".py" if m.group(1).lower() in ("python", "py") else ".gd"
             code_body = m.group(2).strip()
             if len(code_body.splitlines()) >= 4:
                 file_blocks.append((f"script_{idx}{ext}", code_body))
-    else:
-        file_blocks = [(m.group(1).strip(), m.group(2).strip()) for m in file_blocks]
 
     if not file_blocks:
         return saved_files
@@ -272,7 +273,6 @@ def tts_worker(kokoro_pipe, cfg: dict):
         finally:
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
-
 def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str, str, list[str]]:
     while True:
         ensure_model_installed(model)
@@ -287,7 +287,8 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
         spoken_buffer = ""
         header_parsed = False
         in_code_block = False
-        pose, expr = "Relaxed", "Neutral"
+        pose = "Relaxed"
+        expr = "Neutral"
 
         try:
             with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as resp:
@@ -308,7 +309,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
                     spoken_buffer += token
 
                     if not header_parsed:
-                        m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\Vert{}\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
+                        m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\|\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
                         if m:
                             pose = m.group(1).strip()
                             if m.group(2):
@@ -322,12 +323,12 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
 
                     if "```" in spoken_buffer:
                         if not in_code_block:
-                            pre = spoken_buffer.split("```", 1)[0]
-                            clean_pre = strip_for_speech(pre)
+                            split_pre = spoken_buffer.split("```", 1)
+                            clean_pre = strip_for_speech(split_pre[0])
                             if clean_pre:
                                 TTS_QUEUE.put((agent, clean_pre))
                             in_code_block = True
-                            spoken_buffer = spoken_buffer.split("```", 1)[1]
+                            spoken_buffer = split_pre[1]
                         if "```" in spoken_buffer:
                             in_code_block = False
                             spoken_buffer = spoken_buffer.split("```", 1)[1]
@@ -358,7 +359,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
         if rem:
             TTS_QUEUE.put((agent, rem))
 
-    saved_files = save_versioned_code_blocks(full_raw) if agent == "pafir" else []
+    saved_files = save_versioned_code_blocks(full_raw) if agent == "pafir" else list()
     if saved_files:
         TTS_QUEUE.put((agent, f"Saved {', '.join(os.path.basename(f) for f in saved_files)} to your Pafir Code folder."))
 
@@ -369,7 +370,6 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
 
     clean_display = strip_all_tags(full_raw)
     return pose, expr, clean_display, handoff_target, saved_files
-
 def load_memory() -> dict:
     if os.path.exists(MEMORY_FILE):
         try:
@@ -377,14 +377,14 @@ def load_memory() -> dict:
                 return json.load(f)
         except Exception:
             pass
-    return {"pierre_summary": "", "pierre_messages": [], "pafir_summary": "", "pafir_messages": [], "last_pierre_reply": ""}
+    return {"pierre_summary": "", "pierre_messages": list(), "pafir_summary": "", "pafir_messages": list(), "last_pierre_reply": ""}
 
 def save_memory(mem: dict):
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
         json.dump(mem, f, indent=2, ensure_ascii=False)
 
 def get_project_tree_summary() -> str:
-    items = []
+    items = list()
     for root, dirs, files in os.walk(PROJECT_DIR):
         dirs[:] = [d for d in dirs if d not in (".git", ".godot", "__pycache__", "Pierre", "Pafir", "AvatarStage", "Exports")]
         rel_root = os.path.relpath(root, PROJECT_DIR)
@@ -397,7 +397,7 @@ def get_project_tree_summary() -> str:
     return ("PROJECT FILES:\n" + "\n".join(f"- {x}" for x in items[:40])) if items else ""
 
 def load_persistent_context() -> str:
-    blocks = []
+    blocks = list()
     gdd_path = os.path.join(PROJECT_DIR, "GDD.md")
     if os.path.exists(gdd_path):
         with open(gdd_path, "r", encoding="utf-8-sig") as f:
@@ -439,7 +439,7 @@ def vad_mic_loop(whisper_model):
     if whisper_model is None:
         return
     chunk_samples = int(SAMPLE_RATE * CHUNK_DURATION)
-    cal_chunks = []
+    cal_chunks = list()
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as stream:
             for _ in range(4):
@@ -449,7 +449,7 @@ def vad_mic_loop(whisper_model):
             threshold = noise_floor * SPEECH_MULTIPLIER
             ui_log("system", f">> Live Mic Ready (Threshold: {threshold:.4f})")
 
-            speech_buffer = []
+            speech_buffer = list()
             silence_time = 0.0
             recording = False
 
@@ -482,7 +482,6 @@ def vad_mic_loop(whisper_model):
                         silence_time = 0.0
     except Exception as e:
         ui_log("error", f"[Mic Warning] {e}")
-
 def find_project_file(query_name: str) -> str:
     clean = query_name.strip().strip('"').replace("\\", "/")
     candidates = [
@@ -685,5 +684,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
