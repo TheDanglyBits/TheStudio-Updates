@@ -220,6 +220,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
             "model": model,
             "messages": messages,
             "stream": True,
+            "keep_alive": "60m",
             "options": {"num_ctx": num_ctx, "num_gpu": 99}
         }
         full_raw = ""
@@ -464,6 +465,7 @@ def main():
                 ACTIVE_AGENT = "pierre"
                 user_text = re.sub(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pierre[\s,:!?]*", "", user_text, count=1, flags=re.IGNORECASE).strip() or "What's up?"
 
+            forced_heavy = False
             if user_text == "/mute":
                 TTS_MUTED = not TTS_MUTED
                 if TTS_MUTED:
@@ -489,14 +491,24 @@ def main():
                     ui_log("system", ">> Nothing from Pierre to hand off yet.")
                     continue
                 ACTIVE_AGENT = "pafir"
+                forced_heavy = True
                 user_text = f"Implement this locked-in spec from Pierre:\n\n{mem['last_pierre_reply']}"
                 ui_log("system", ">> Handed off Pierre's spec to PAFIR...")
 
             ui_log("user", f"[Joey]: {user_text}")
             cfg = load_config()
             agent = ACTIVE_AGENT
-            model = cfg[agent]["model"]
-            num_ctx = 8192 if agent == "pierre" else 16384
+            heavy_model = cfg[agent]["model"]
+            fast_model = "qwen2.5-coder:3b" if ("3b" in heavy_model or "7b" in heavy_model) else "qwen2.5-coder:7b"
+            needs_heavy = forced_heavy or (
+                agent == "pafir" and (
+                    len(user_text) > 220
+                    or "```" in user_text
+                    or bool(re.search(r"\b(code|script|gdscript|function|class|shader|debug|bug|error|fix|implement|write|build|system|node|signal|physics)\b", user_text.lower()))
+                )
+            )
+            model = heavy_model if needs_heavy else fast_model
+            num_ctx = 16384 if needs_heavy else 4096
             msg_key = f"{agent}_messages"
             sum_key = f"{agent}_summary"
 
