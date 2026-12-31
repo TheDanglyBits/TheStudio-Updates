@@ -245,6 +245,11 @@ def strip_all_tags(text: str) -> str:
 def strip_for_speech(text: str) -> str:
     t = strip_all_tags(text)
     t = re.sub(r"```[\s\(\S\)]*?```", " Code saved to Pafir Code folder. ", t)
+    lines = [
+        ln for ln in t.splitlines()
+        if not re.search(r"^\s*(?:func|var|const|class|extends|signal|for|while|if|elif|else|return|def|import)\b|[{}();=]{2,}", ln)
+    ]
+    t = " ".join(lines)
     t = re.sub(r"`([^`]+)`", r"\1", t)
     t = re.sub(r"[#*_~>|]", "", t)
     return re.sub(r"\s+", " ", t).strip()
@@ -360,8 +365,6 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
             TTS_QUEUE.put((agent, rem))
 
     saved_files = save_versioned_code_blocks(full_raw) if agent == "pafir" else list()
-    if saved_files:
-        TTS_QUEUE.put((agent, f"Saved {', '.join(os.path.basename(f) for f in saved_files)} to your Pafir Code folder."))
 
     handoff_target = ""
     hm = re.search(r"\[HANDOFF:\s*(pierre|pafir)\]", full_raw, re.IGNORECASE)
@@ -416,8 +419,13 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
     poses, exprs = scan_assets(folder)
     pose_str = ", ".join(poses) if poses else "Relaxed, Explaining, Thinking"
     expr_str = ", ".join(exprs) if exprs else "Neutral, Happy, Thinking"
-    code_rule = ""
-    if agent == "pafir":
+    if agent == "pierre":
+        code_rule = (
+            "DESIGNER ROLE RULE (CRITICAL): NEVER write code, scripts, syntax, or math formulas. "
+            "Keep replies concise (2 to 4 natural spoken sentences): briefly confirm the requested features, "
+            "pitch 1 cool creative or game-feel suggestion when helpful, and hand off implementation to Pafir.\n"
+        )
+    else:
         code_rule = (
             "CODE EXPORT RULE (CRITICAL): Whenever writing or updating a script, put [FILE: filename.gd] right before the ```gdscript code block, "
             "and include [CHANGES: concise summary of features added or bugs fixed] in your reply so it auto-saves with version tracking.\n"
@@ -659,15 +667,19 @@ def main():
                 sys_prompt += f"\n\nSESSION SUMMARY:\n{mem[sum_key]}"
             payload_msgs = [{"role": "system", "content": sys_prompt}] + mem[msg_key]
 
+            t_start = time.perf_counter()
             try:
                 pose, expr, clean_reply, handoff_target, saved_files = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
+                elapsed = time.perf_counter() - t_start
                 mem[msg_key].append({"role": "assistant", "content": clean_reply})
                 if agent == "pierre":
                     mem["last_pierre_reply"] = clean_reply
                 save_memory(mem)
                 ui_log(agent, f"[{agent.upper()} | {pose}]: {clean_reply}")
                 for sf in saved_files:
-                    ui_log("system", f">> Saved versioned script: {sf}")
+                    ui_log("system", f">> Saved {sf} ({elapsed:.1f}s)")
+                if agent == "pafir" and saved_files:
+                    TTS_QUEUE.put((agent, f"Finished in {elapsed:.1f} seconds."))
             except Exception as e:
                 handoff_target = ""
                 ui_log("error", f"[Error] {e}")
@@ -682,5 +694,5 @@ def main():
             else:
                 send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
-if __name__ == "__main__":
-    main()
+            if __name__ == "__main__":
+                main()
