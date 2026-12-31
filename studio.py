@@ -61,6 +61,7 @@ MIC_ENABLED = True
 TTS_MUTED = False
 IS_SPEAKING = False
 ACTIVE_AGENT = "pierre"
+STUDIO_MODE = "pierre"
 PROJECT_DIR = STUDIO_DIR
 def minimize_studio_window():
     try:
@@ -238,7 +239,7 @@ def save_versioned_code_blocks(raw_reply: str) -> list[str]:
     return saved_files
 
 def strip_all_tags(text: str) -> str:
-    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE|HANDOFF|FILE|CHANGES):[^\]]*\]", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE|HANDOFF|FILE|CHANGES|PASS):[^\]]*\]|\[PASS\]", "", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:POSE|EXPR|STATE|HANDOFF)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
@@ -278,15 +279,18 @@ def tts_worker(kokoro_pipe, cfg: dict):
         finally:
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
-def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str, str, list[str]]:
+def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int, max_tokens: int = -1) -> tuple[str, str, str, str, list[str]]:
     while True:
         ensure_model_installed(model)
+        options = {"num_ctx": num_ctx, "num_gpu": 99}
+        if max_tokens > 0:
+            options["num_predict"] = max_tokens
         payload = {
             "model": model,
             "messages": messages,
             "stream": True,
             "keep_alive": "60m",
-            "options": {"num_ctx": num_ctx, "num_gpu": 99}
+            "options": options
         }
         full_raw = ""
         spoken_buffer = ""
@@ -373,6 +377,45 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
 
     clean_display = strip_all_tags(full_raw)
     return pose, expr, clean_display, handoff_target, saved_files
+
+def check_teammate_interjection(speaker: str, speaker_reply: str, cfg: dict):
+    other = "pafir" if speaker == "pierre" else "pierre"
+    heavy_m = cfg[other]["model"]
+    fast_m = "qwen2.5-coder:3b" if ("3b" in heavy_m or "7b" in heavy_m) else "qwen2.5-coder:7b"
+    role_note = (
+        "You are Pafir (Lead Godot Engineer) listening in. Pierre (Lead Designer) just pitched an idea to Joey. "
+        "ONLY chime in if Pierre's idea adds heavy coding scope, performance/architecture risk, or needs a quick technical reality check—or if you want to drop a witty 1-sentence engineer reaction. "
+        "Otherwise reply with ONLY [PASS]. Keep any interjection to 1-2 punchy spoken sentences max."
+        if other == "pafir" else
+        "You are Pierre (Lead Game Designer) listening in. Pafir (Lead Engineer) just spoke to Joey. "
+        "ONLY chime in if there is an important game-feel, UX, or player-fun point to add in 1-2 punchy sentences. Otherwise reply with ONLY [PASS]."
+    )
+    msgs = [
+        {"role": "system", "content": f"{cfg[other]['system_prompt']}\n\n{role_note}\nStart with [POSE: Explaining | EXPR: Skeptical] if chiming in."},
+        {"role": "user", "content": f"{speaker.upper()} just said to Joey:\n\"{speaker_reply}\"\n\nDo you chime in, or [PASS]?"}
+    ]
+    try:
+        resp = requests.post(OLLAMA_URL, json={
+            "model": fast_m, "messages": msgs, "stream": False, "keep_alive": "60m",
+            "options": {"num_ctx": 2048, "num_gpu": 99, "num_predict": 90}
+        }, timeout=30).json()
+        raw = resp.get("message", {}).get("content", "").strip()
+        if "[PASS]" in raw.upper() or len(raw) < 6:
+            return
+        pose = "Explaining"
+        pm = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)", raw, re.IGNORECASE)
+        if pm:
+            pose = pm.group(1).strip()
+        clean = strip_all_tags(raw)
+        spoken = strip_for_speech(clean)
+        if spoken:
+            send_ws({"type": "state", "agent": other, "status": "speaking", "pose": pose, "expr": "Skeptical"})
+            ui_log(other, f"[{other.upper()} (Interjecting) | {pose}]: {clean}")
+            TTS_QUEUE.put((other, spoken))
+            while IS_SPEAKING or not TTS_QUEUE.empty():
+                time.sleep(0.1)
+    except Exception:
+        pass
 def load_memory() -> dict:
     if os.path.exists(MEMORY_FILE):
         try:
@@ -421,9 +464,9 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
     expr_str = ", ".join(exprs) if exprs else "Neutral, Happy, Thinking"
     if agent == "pierre":
         code_rule = (
-            "DESIGNER ROLE RULE (CRITICAL): NEVER write code, scripts, syntax, or math formulas. "
-            "Keep replies concise (2 to 4 natural spoken sentences): briefly confirm the requested features, "
-            "pitch 1 cool creative or game-feel suggestion when helpful, and hand off implementation to Pafir.\n"
+            "DESIGNER ROLE RULE (CRITICAL): NEVER write code, node trees, scripts, syntax, or math formulas. "
+            "Keep replies to 2-3 punchy spoken sentences: briefly confirm the requested features, "
+            "pitch 1 cool creative or game-feel suggestion when helpful, and if Joey asks to pass to Pafir, append [HANDOFF: pafir].\n"
         )
     else:
         code_rule = (
@@ -507,11 +550,12 @@ def find_project_file(query_name: str) -> str:
     return ""
 
 def main():
-    global ACTIVE_AGENT, MIC_ENABLED, TTS_MUTED, PROJECT_DIR
+    global ACTIVE_AGENT, STUDIO_MODE, MIC_ENABLED, TTS_MUTED, PROJECT_DIR
     parser = argparse.ArgumentParser()
     parser.add_argument("--agent", default="pierre")
     args = parser.parse_args()
-    ACTIVE_AGENT = "pafir" if args.agent == "pafir" else "pierre"
+    STUDIO_MODE = args.agent.lower()
+    ACTIVE_AGENT = "pafir" if STUDIO_MODE == "pafir" else "pierre"
 
     threading.Thread(target=start_ws_server, daemon=True).start()
 
@@ -654,6 +698,7 @@ def main():
             )
             model = heavy_model if needs_heavy else fast_model
             num_ctx = 16384 if needs_heavy else 4096
+            max_tok = 160 if agent == "pierre" else -1
             msg_key = f"{agent}_messages"
             sum_key = f"{agent}_summary"
 
@@ -668,8 +713,11 @@ def main():
             payload_msgs = [{"role": "system", "content": sys_prompt}] + mem[msg_key]
 
             t_start = time.perf_counter()
+            clean_reply = ""
+            saved_files = list()
+            handoff_target = ""
             try:
-                pose, expr, clean_reply, handoff_target, saved_files = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
+                pose, expr, clean_reply, handoff_target, saved_files = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx, max_tok)
                 elapsed = time.perf_counter() - t_start
                 mem[msg_key].append({"role": "assistant", "content": clean_reply})
                 if agent == "pierre":
@@ -681,7 +729,6 @@ def main():
                 if agent == "pafir" and saved_files:
                     TTS_QUEUE.put((agent, f"Finished in {elapsed:.1f} seconds."))
             except Exception as e:
-                handoff_target = ""
                 ui_log("error", f"[Error] {e}")
 
             while IS_SPEAKING or not TTS_QUEUE.empty():
@@ -691,9 +738,12 @@ def main():
                 ACTIVE_AGENT = handoff_target
                 send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
                 ui_log("system", f">> {agent.upper()} handed control over to {ACTIVE_AGENT.upper()}")
+                if ACTIVE_AGENT == "pafir" and clean_reply:
+                    INCOMING_QUEUE.put({"type": "user_input", "text": "/handoff"})
             else:
-                send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+                if STUDIO_MODE == "both" and clean_reply and not saved_files:
+                    check_teammate_interjection(agent, clean_reply, cfg)
+                send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
 if __name__ == "__main__":
     main()
-
