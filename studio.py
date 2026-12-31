@@ -1,0 +1,394 @@
+import argparse
+import asyncio
+import json
+import os
+import queue
+import re
+import threading
+import time
+import numpy as np
+import requests
+import sounddevice as sd
+import websockets
+from faster_whisper import WhisperModel
+from kokoro import KPipeline
+
+OLLAMA_URL = "http://localhost:11434/api/chat"
+STUDIO_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(STUDIO_DIR, "agents_config.json")
+MEMORY_FILE = os.path.join(STUDIO_DIR, "studio_memory.json")
+NOTES_FILE = os.path.join(STUDIO_DIR, "STUDIO_NOTES.md")
+
+MAX_HISTORY_MESSAGES = 24
+KEEP_RECENT_MESSAGES = 12
+
+SAMPLE_RATE = 16000
+CHUNK_DURATION = 0.25
+SILENCE_TIMEOUT = 1.15
+MIN_SPEECH_SEC = 0.65
+SPEECH_MULTIPLIER = 2.8
+
+HALLUCINATIONS = {
+    "you", "you.", "thank you", "thank you.", "thanks for watching",
+    "thanks for watching.", "bye", "bye.", "yeah", "okay", "hmm", "uh", "um", ""
+}
+
+CONNECTED_CLIENTS = set()
+WS_LOOP = None
+INCOMING_QUEUE = queue.Queue()
+TTS_QUEUE = queue.Queue()
+
+MIC_ENABLED = True
+TTS_MUTED = False
+IS_SPEAKING = False
+ACTIVE_AGENT = "pierre"
+PROJECT_DIR = STUDIO_DIR
+
+def hard_shutdown():
+    global IS_SPEAKING, MIC_ENABLED
+    MIC_ENABLED = False
+    IS_SPEAKING = False
+    try:
+        sd.stop()
+    except Exception:
+        pass
+    os._exit(0)
+
+async def ws_handler(websocket):
+    CONNECTED_CLIENTS.add(websocket)
+    try:
+        async for raw in websocket:
+            try:
+                data = json.loads(raw)
+                if data.get("type") == "quit":
+                    hard_shutdown()
+                INCOMING_QUEUE.put(data)
+            except Exception:
+                pass
+    finally:
+        CONNECTED_CLIENTS.discard(websocket)
+        if not CONNECTED_CLIENTS:
+            hard_shutdown()
+
+async def run_ws_main():
+    global WS_LOOP
+    WS_LOOP = asyncio.get_running_loop()
+    async with websockets.serve(ws_handler, "localhost", 8765):
+        await asyncio.Future()
+
+def start_ws_server():
+    asyncio.run(run_ws_main())
+
+def send_ws(payload: dict):
+    if not CONNECTED_CLIENTS or WS_LOOP is None:
+        return
+    msg = json.dumps(payload)
+    for ws in list(CONNECTED_CLIENTS):
+        asyncio.run_coroutine_threadsafe(ws.send(msg), WS_LOOP)
+
+def ui_log(kind: str, text: str):
+    send_ws({"type": "log", "kind": kind, "text": text})
+
+def load_config() -> dict:
+    with open(CONFIG_FILE, "r", encoding="utf-8-sig") as f:
+        return json.load(f)
+
+def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
+    base = os.path.join(STUDIO_DIR, agent_folder)
+    poses, exprs = [], []
+    p_dir = os.path.join(base, "Poses")
+    e_dir = os.path.join(base, "Expressions")
+    if os.path.isdir(p_dir):
+        poses = sorted([
+            os.path.splitext(fn)[0].replace(f"{agent_folder}_Pose_", "")
+            for fn in os.listdir(p_dir) if fn.lower().endswith(".png")
+        ])
+    if os.path.isdir(e_dir):
+        exprs = sorted([
+            os.path.splitext(fn)[0].replace(f"{agent_folder}_Expr_", "")
+            for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
+        ])
+    return poses, exprs
+
+def strip_all_tags(text: str) -> str:
+    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE):[^\]]*\]", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:POSE|EXPR|STATE)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+def strip_for_speech(text: str) -> str:
+    t = strip_all_tags(text)
+    t = re.sub(r"```[\s\S]*?```", " Code block written in terminal. ", t)
+    t = re.sub(r"`([^`]+)`", r"\1", t)
+    t = re.sub(r"[#*_~>|]", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+def tts_worker(kokoro_pipe, cfg: dict):
+    global IS_SPEAKING
+    while True:
+        item = TTS_QUEUE.get()
+        if item is None:
+            break
+        agent, sentence = item
+        if TTS_MUTED or not sentence.strip():
+            continue
+        acfg = cfg[agent]
+        voice_id = acfg.get("voice", "am_fenrir")
+        speed = float(acfg.get("speed", 1.05))
+        IS_SPEAKING = True
+        try:
+            for _, _, audio in kokoro_pipe(sentence, voice=voice_id, speed=speed):
+                if TTS_MUTED:
+                    break
+                sd.play(audio, 24000)
+                sd.wait()
+        except Exception as e:
+            ui_log("error", f"[TTS Error] {e}")
+        finally:
+            if TTS_QUEUE.empty():
+                IS_SPEAKING = False
+
+def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str]:
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "options": {"num_ctx": num_ctx}
+    }
+    full_raw = ""
+    spoken_buffer = ""
+    header_parsed = False
+    pose, expr = "Relaxed", "Neutral"
+
+    with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as resp:
+        resp.raise_for_status()
+        for line in resp.iter_lines():
+            if not line:
+                continue
+            chunk = json.loads(line.decode("utf-8"))
+            token = chunk.get("message", {}).get("content", "")
+            full_raw += token
+            spoken_buffer += token
+
+            if not header_parsed:
+                m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\|\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
+                if m:
+                    pose = m.group(1).strip()
+                    if m.group(2):
+                        expr = m.group(2).strip()
+                    header_parsed = True
+                    send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
+                    spoken_buffer = full_raw[m.end():]
+                elif len(full_raw) > 80:
+                    header_parsed = True
+                    send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
+
+            if header_parsed and "[" not in spoken_buffer:
+                parts = re.split(r"(?<=[.!?])\s+", spoken_buffer)
+                if len(parts) > 1:
+                    for complete_sent in parts[:-1]:
+                        clean_s = strip_for_speech(complete_sent)
+                        if clean_s:
+                            TTS_QUEUE.put((agent, clean_s))
+                    spoken_buffer = parts[-1]
+
+    if not header_parsed:
+        send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
+
+    rem = strip_for_speech(spoken_buffer)
+    if rem:
+        TTS_QUEUE.put((agent, rem))
+
+    clean_display = strip_all_tags(full_raw)
+    return pose, expr, clean_display
+
+def load_memory() -> dict:
+    if os.path.exists(MEMORY_FILE):
+        try:
+            with open(MEMORY_FILE, "r", encoding="utf-8-sig") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"pierre_summary": "", "pierre_messages": [], "pafir_summary": "", "pafir_messages": [], "last_pierre_reply": ""}
+
+def save_memory(mem: dict):
+    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(mem, f, indent=2, ensure_ascii=False)
+
+def load_persistent_context() -> str:
+    blocks = []
+    gdd_path = os.path.join(PROJECT_DIR, "GDD.md")
+    if os.path.exists(gdd_path):
+        with open(gdd_path, "r", encoding="utf-8-sig") as f:
+            blocks.append(f"ACTIVE PROJECT GDD:\n{f.read()}")
+    if os.path.exists(NOTES_FILE):
+        with open(NOTES_FILE, "r", encoding="utf-8-sig") as f:
+            blocks.append(f"STUDIO NOTES:\n{f.read()}")
+    return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
+
+def build_system_prompt(agent: str, cfg: dict) -> str:
+    acfg = cfg[agent]
+    folder = "Pierre" if agent == "pierre" else "Pafir"
+    poses, exprs = scan_assets(folder)
+    pose_str = ", ".join(poses) if poses else "Relaxed, Explaining, Thinking"
+    expr_str = ", ".join(exprs) if exprs else "Neutral, Happy, Thinking"
+    return (
+        f"{acfg['system_prompt']}\n\n"
+        f"AVATAR TAG RULE (CRITICAL): Start EVERY response with exactly ONE tag on its own prefix:\n"
+        f"[POSE: <PoseName> | EXPR: <ExprName>]\n"
+        f"Valid Poses: {pose_str}\n"
+        f"Valid Expressions: {expr_str}\n"
+        f"Never repeat or mention the tag inside your spoken text."
+        f"{load_persistent_context()}"
+    )
+
+def vad_mic_loop(whisper_model):
+    global MIC_ENABLED
+    chunk_samples = int(SAMPLE_RATE * CHUNK_DURATION)
+    cal_chunks = []
+    try:
+        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32") as stream:
+            for _ in range(4):
+                data, _ = stream.read(chunk_samples)
+                cal_chunks.append(float(np.sqrt(np.mean(data ** 2))))
+            noise_floor = max(np.mean(cal_chunks), 0.003)
+            threshold = noise_floor * SPEECH_MULTIPLIER
+            ui_log("system", f">> Live Mic Ready (Threshold: {threshold:.4f})")
+
+            speech_buffer = []
+            silence_time = 0.0
+            recording = False
+
+            while True:
+                data, _ = stream.read(chunk_samples)
+                if not MIC_ENABLED or IS_SPEAKING:
+                    speech_buffer.clear()
+                    recording = False
+                    silence_time = 0.0
+                    continue
+
+                rms = float(np.sqrt(np.mean(data ** 2)))
+                if rms > threshold:
+                    recording = True
+                    silence_time = 0.0
+                    speech_buffer.append(data.copy())
+                elif recording:
+                    silence_time += CHUNK_DURATION
+                    speech_buffer.append(data.copy())
+                    if silence_time >= SILENCE_TIMEOUT:
+                        total_sec = len(speech_buffer) * CHUNK_DURATION
+                        if total_sec >= MIN_SPEECH_SEC:
+                            audio_np = np.concatenate(speech_buffer, axis=0).flatten()
+                            segments, _ = whisper_model.transcribe(audio_np, beam_size=1, language="en")
+                            text = " ".join(seg.text.strip() for seg in segments).strip()
+                            if text.lower() not in HALLUCINATIONS and len(text) > 1:
+                                INCOMING_QUEUE.put({"type": "user_input", "text": text})
+                        speech_buffer.clear()
+                        recording = False
+                        silence_time = 0.0
+    except Exception as e:
+        ui_log("error", f"[Mic Warning] {e}")
+
+def main():
+    global ACTIVE_AGENT, MIC_ENABLED, TTS_MUTED, PROJECT_DIR
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--agent", default="pierre")
+    args = parser.parse_args()
+    ACTIVE_AGENT = "pafir" if args.agent == "pafir" else "pierre"
+
+    threading.Thread(target=start_ws_server, daemon=True).start()
+    cfg = load_config()
+    mem = load_memory()
+
+    kokoro_pipe = KPipeline(lang_code="a", device="cpu")
+    threading.Thread(target=tts_worker, args=(kokoro_pipe, cfg), daemon=True).start()
+
+    whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+    threading.Thread(target=vad_mic_loop, args=(whisper_model,), daemon=True).start()
+
+    while not CONNECTED_CLIENTS:
+        time.sleep(0.1)
+
+    ui_log("system", f"=== STUDIO ONLINE ({ACTIVE_AGENT.upper()} active) ===")
+    send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+
+    while True:
+        event = INCOMING_QUEUE.get()
+        etype = event.get("type")
+
+        if etype == "quit":
+            save_memory(mem)
+            hard_shutdown()
+        elif etype == "toggle_mic":
+            MIC_ENABLED = not MIC_ENABLED
+            send_ws({"type": "mic_status", "enabled": MIC_ENABLED})
+            ui_log("system", f">> Mic {'ON' if MIC_ENABLED else 'OFF'}")
+        elif etype == "switch_agent":
+            ACTIVE_AGENT = event.get("agent", "pierre")
+            send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+            ui_log("system", f">> Focus switched to {ACTIVE_AGENT.upper()}")
+        elif etype == "user_input":
+            user_text = event.get("text", "").strip()
+            if not user_text:
+                continue
+
+            if user_text == "/mute":
+                TTS_MUTED = not TTS_MUTED
+                if TTS_MUTED:
+                    sd.stop()
+                ui_log("system", f">> Audio {'MUTED' if TTS_MUTED else 'UNMUTED'}")
+                continue
+            elif user_text.startswith("/remember "):
+                note = user_text[10:].strip()
+                with open(NOTES_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"- {note}\n")
+                ui_log("system", f">> Saved to STUDIO_NOTES.md: {note}")
+                continue
+            elif user_text.startswith("/project "):
+                new_p = user_text[9:].strip().strip('"')
+                if os.path.isdir(new_p):
+                    PROJECT_DIR = new_p
+                    ui_log("system", f">> Project folder set to: {PROJECT_DIR}")
+                else:
+                    ui_log("error", f">> Folder not found: {new_p}")
+                continue
+            elif user_text == "/handoff":
+                if not mem.get("last_pierre_reply"):
+                    ui_log("system", ">> Nothing from Pierre to hand off yet.")
+                    continue
+                ACTIVE_AGENT = "pafir"
+                user_text = f"Implement this locked-in spec from Pierre:\n\n{mem['last_pierre_reply']}"
+                ui_log("system", ">> Handed off Pierre's spec to PAFIR...")
+
+            ui_log("user", f"[Joey]: {user_text}")
+            agent = ACTIVE_AGENT
+            model = cfg[agent]["model"]
+            num_ctx = 8192 if agent == "pierre" else 16384
+            msg_key = f"{agent}_messages"
+            sum_key = f"{agent}_summary"
+
+            send_ws({"type": "state", "agent": agent, "status": "thinking", "pose": "Sitting", "expr": "Thinking"})
+            mem[msg_key].append({"role": "user", "content": user_text})
+            if len(mem[msg_key]) > MAX_HISTORY_MESSAGES:
+                mem[msg_key] = mem[msg_key][-KEEP_RECENT_MESSAGES:]
+
+            sys_prompt = build_system_prompt(agent, cfg)
+            if mem.get(sum_key):
+                sys_prompt += f"\n\nSESSION SUMMARY:\n{mem[sum_key]}"
+            payload_msgs = [{"role": "system", "content": sys_prompt}] + mem[msg_key]
+
+            try:
+                pose, expr, clean_reply = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
+                mem[msg_key].append({"role": "assistant", "content": clean_reply})
+                if agent == "pierre":
+                    mem["last_pierre_reply"] = clean_reply
+                save_memory(mem)
+                ui_log(agent, f"[{agent.upper()} | {pose}]: {clean_reply}")
+            except Exception as e:
+                ui_log("error", f"[Error] {e}")
+
+            while IS_SPEAKING or not TTS_QUEUE.empty():
+                time.sleep(0.1)
+            send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+
+if __name__ == "__main__":
+    main()
