@@ -59,25 +59,19 @@ TTS_MUTED = False
 IS_SPEAKING = False
 ACTIVE_AGENT = "pierre"
 PROJECT_DIR = STUDIO_DIR
-def clear_always_on_top():
+def minimize_studio_window():
     try:
-        user32 = ctypes.windll.user32
-        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-        HWND_NOTOPMOST = -2
-        SWP_NOMOVE = 0x0002
-        SWP_NOSIZE = 0x0001
-        SWP_NOACTIVATE = 0x0010
-
-        def enum_cb(hwnd, _):
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length > 0:
-                buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buf, length + 1)
-                if "AvatarStage" in buf.value or "TheStudio" in buf.value:
-                    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        u32 = ctypes.windll.user32
+        cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _min_cb(hwnd, _):
+            ln = u32.GetWindowTextLengthW(hwnd)
+            if ln > 0:
+                b = ctypes.create_unicode_buffer(ln + 1)
+                u32.GetWindowTextW(hwnd, b, ln + 1)
+                if "AvatarStage" in b.value or "TheStudio" in b.value:
+                    u32.ShowWindow(hwnd, 6)
             return True
-
-        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+        u32.EnumWindows(cb_t(_min_cb), 0)
     except Exception:
         pass
 
@@ -324,7 +318,6 @@ def vad_mic_loop(whisper_model):
                         silence_time = 0.0
     except Exception as e:
         ui_log("error", f"[Mic Warning] {e}")
-
 def main():
     global ACTIVE_AGENT, MIC_ENABLED, TTS_MUTED, PROJECT_DIR
     parser = argparse.ArgumentParser()
@@ -336,8 +329,6 @@ def main():
 
     while not CONNECTED_CLIENTS:
         time.sleep(0.1)
-
-    clear_always_on_top()
 
     try:
         cfg = load_config()
@@ -384,7 +375,11 @@ def main():
                 continue
 
             low = user_text.lower()
-            if low in ("/pafir", "@pafir"):
+            if low in ("/min", "/minimize", "minimize", "minimize window", "hide window"):
+                minimize_studio_window()
+                ui_log("system", ">> Minimized to taskbar (Mic still active!)")
+                continue
+            elif low in ("/pafir", "@pafir"):
                 ACTIVE_AGENT = "pafir"
                 send_ws({"type": "state", "agent": "pafir", "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
                 ui_log("system", ">> Focus switched to PAFIR")
@@ -428,23 +423,6 @@ def main():
                 ACTIVE_AGENT = "pafir"
                 user_text = f"Implement this locked-in spec from Pierre:\n\n{mem['last_pierre_reply']}"
                 ui_log("system", ">> Handed off Pierre's spec to PAFIR...")
-            if low in ("/min", "/minimize", "minimize", "minimize window", "hide window"):
-                try:
-                    u32 = ctypes.windll.user32
-                    cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
-                    def _min_cb(hwnd, _):
-                        ln = u32.GetWindowTextLengthW(hwnd)
-                        if ln > 0:
-                            b = ctypes.create_unicode_buffer(ln + 1)
-                            u32.GetWindowTextW(hwnd, b, ln + 1)
-                            if "AvatarStage" in b.value or "TheStudio" in b.value:
-                                u32.ShowWindow(hwnd, 6)
-                        return True
-                    u32.EnumWindows(cb_t(_min_cb), 0)
-                    ui_log("system", ">> Minimized to taskbar (Mic still active!)")
-                except Exception:
-                    pass
-                continue
 
             ui_log("user", f"[Joey]: {user_text}")
             agent = ACTIVE_AGENT
@@ -477,5 +455,5 @@ def main():
                 time.sleep(0.1)
             send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
-            if __name__ == "__main__":
-            main()
+if __name__ == "__main__":
+    main()
