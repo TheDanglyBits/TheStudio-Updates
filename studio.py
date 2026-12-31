@@ -694,5 +694,6 @@ def main():
             else:
                 send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
-            if __name__ == "__main__":
-                main()
+if __name__ == "__main__":
+    main()
+
