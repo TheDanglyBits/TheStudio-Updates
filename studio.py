@@ -53,6 +53,7 @@ CONNECTED_CLIENTS = set()
 WS_LOOP = None
 INCOMING_QUEUE = queue.Queue()
 TTS_QUEUE = queue.Queue()
+INSTALLED_MODELS_CACHE = set()
 
 MIC_ENABLED = True
 TTS_MUTED = False
@@ -140,6 +141,26 @@ def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
             for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
         ])
     return poses, exprs
+def ensure_model_installed(model: str):
+    if model in INSTALLED_MODELS_CACHE:
+        return
+    try:
+        tags = requests.get("http://localhost:11434/api/tags", timeout=5).json()
+        existing = {m.get("name", "") for m in tags.get("models", [])}
+        if model in existing or f"{model}:latest" in existing:
+            INSTALLED_MODELS_CACHE.add(model)
+            return
+    except Exception:
+        pass
+
+    ui_log("system", f">> First-time setup: downloading {model} (please wait a moment)...")
+    with requests.post("http://localhost:11434/api/pull", json={"name": model, "stream": True}, stream=True, timeout=1800) as r:
+        r.raise_for_status()
+        for _ in r.iter_lines():
+            pass
+    INSTALLED_MODELS_CACHE.add(model)
+    ui_log("system", f">> {model} ready!")
+
 def strip_all_tags(text: str) -> str:
     cleaned = re.sub(r"\[(?:POSE|EXPR|STATE):[^\]]*\]", "", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:POSE|EXPR|STATE)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
@@ -176,8 +197,8 @@ def tts_worker(kokoro_pipe, cfg: dict):
         finally:
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
-
 def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str]:
+    ensure_model_installed(model)
     payload = {
         "model": model,
         "messages": messages,
