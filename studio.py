@@ -1,13 +1,15 @@
 import argparse
 import asyncio
 import ctypes
+import datetime
+import glob
 import json
 import os
 import queue
 import re
+import subprocess
 import threading
 import time
-import traceback
 import numpy as np
 import requests
 import sounddevice as sd
@@ -141,6 +143,7 @@ def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
             for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
         ])
     return poses, exprs
+
 MODEL_FALLBACK_CHAIN = {
     "qwen2.5-coder:32b": "qwen2.5-coder:14b",
     "qwen2.5-coder:14b": "qwen2.5-coder:7b",
@@ -177,14 +180,70 @@ def ensure_model_installed(model: str):
     INSTALLED_MODELS_CACHE.add(model)
     ui_log("system", f">> {model} ready!")
 
+def get_pafir_code_dir() -> str:
+    out_dir = os.path.join(PROJECT_DIR, "Pafir Code")
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+def save_versioned_code_blocks(raw_reply: str) -> list[str]:
+    saved_files = []
+    # Match [FILE: name.gd] followed by ```lang ... ``` OR standalone ```gdscript ... ```
+    file_blocks = list(re.finditer(r"\[FILE:\s*([^\]]+)\]\s*```[a-zA-Z0-9_-]*\s*\n([\s\(\S\)]*?)```", raw_reply, re.IGNORECASE))
+    if not file_blocks:
+        raw_code = list(re.finditer(r"```(gdscript|gd|python|py)\s*\n([\s\(\S\)]*?)```", raw_reply, re.IGNORECASE))
+        for idx, m in enumerate(raw_code, 1):
+            ext = ".py" if m.group(1).lower() in ("python", "py") else ".gd"
+            code_body = m.group(2).strip()
+            if len(code_body.splitlines()) >= 4:
+                file_blocks.append((f"script_{idx}{ext}", code_body))
+    else:
+        file_blocks = [(m.group(1).strip(), m.group(2).strip()) for m in file_blocks]
+
+    if not file_blocks:
+        return saved_files
+
+    chg_m = re.search(r"\[CHANGES:\s*([^\]]+)\]", raw_reply, re.IGNORECASE)
+    changes_note = chg_m.group(1).strip() if chg_m else "Initial implementation / iteration update."
+    out_dir = get_pafir_code_dir()
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    for raw_name, code_body in file_blocks:
+        base_name = os.path.basename(raw_name.replace("\\", "/"))
+        stem, ext = os.path.splitext(base_name)
+        if not ext:
+            ext = ".gd"
+        stem = re.sub(r"_v\d+$", "", stem, flags=re.IGNORECASE)
+
+        existing = glob.glob(os.path.join(out_dir, f"{stem}_v*{ext}"))
+        max_v = 0
+        for p in existing:
+            vm = re.search(r"_v(\d+)" + re.escape(ext) + r"$", os.path.basename(p), re.IGNORECASE)
+            if vm:
+                max_v = max(max_v, int(vm.group(1)))
+        next_v = max_v + 1
+        out_name = f"{stem}_v{next_v}{ext}"
+        out_path = os.path.join(out_dir, out_name)
+
+        cmt = "//" if ext in (".cs", ".js", ".ts", ".cpp", ".h") else "#"
+        footer = (
+            f"\n\n{cmt} ==========================================================\n"
+            f"{cmt} File: {out_name} | Version: v{next_v} | Generated: {stamp}\n"
+            f"{cmt} Changes / Fixes: {changes_note}\n"
+            f"{cmt} ==========================================================\n"
+        )
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(code_body + footer)
+        saved_files.append(f"Pafir Code/{out_name}")
+    return saved_files
+
 def strip_all_tags(text: str) -> str:
-    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE|HANDOFF):[^\]]*\]", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE|HANDOFF|FILE|CHANGES):[^\]]*\]", "", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:POSE|EXPR|STATE|HANDOFF)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 def strip_for_speech(text: str) -> str:
     t = strip_all_tags(text)
-    t = re.sub(r"```[\s\(\S\)]*?```", " Code block written in terminal. ", t)
+    t = re.sub(r"```[\s\(\S\)]*?```", " Code saved to Pafir Code folder. ", t)
     t = re.sub(r"`([^`]+)`", r"\1", t)
     t = re.sub(r"[#*_~>|]", "", t)
     return re.sub(r"\s+", " ", t).strip()
@@ -213,7 +272,8 @@ def tts_worker(kokoro_pipe, cfg: dict):
         finally:
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
-def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str, str]:
+
+def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str, str, list[str]]:
     while True:
         ensure_model_installed(model)
         payload = {
@@ -226,6 +286,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
         full_raw = ""
         spoken_buffer = ""
         header_parsed = False
+        in_code_block = False
         pose, expr = "Relaxed", "Neutral"
 
         try:
@@ -247,7 +308,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
                     spoken_buffer += token
 
                     if not header_parsed:
-                        m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\|\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
+                        m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\Vert{}\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
                         if m:
                             pose = m.group(1).strip()
                             if m.group(2):
@@ -259,7 +320,19 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
                             header_parsed = True
                             send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
 
-                    if header_parsed and "[" not in spoken_buffer:
+                    if "```" in spoken_buffer:
+                        if not in_code_block:
+                            pre = spoken_buffer.split("```", 1)[0]
+                            clean_pre = strip_for_speech(pre)
+                            if clean_pre:
+                                TTS_QUEUE.put((agent, clean_pre))
+                            in_code_block = True
+                            spoken_buffer = spoken_buffer.split("```", 1)[1]
+                        if "```" in spoken_buffer:
+                            in_code_block = False
+                            spoken_buffer = spoken_buffer.split("```", 1)[1]
+
+                    if header_parsed and not in_code_block and "[" not in spoken_buffer:
                         parts = re.split(r"(?<=[.!?])\s+", spoken_buffer)
                         if len(parts) > 1:
                             for complete_sent in parts[:-1]:
@@ -280,9 +353,14 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
     if not header_parsed:
         send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
 
-    rem = strip_for_speech(spoken_buffer)
-    if rem:
-        TTS_QUEUE.put((agent, rem))
+    if not in_code_block:
+        rem = strip_for_speech(spoken_buffer)
+        if rem:
+            TTS_QUEUE.put((agent, rem))
+
+    saved_files = save_versioned_code_blocks(full_raw) if agent == "pafir" else []
+    if saved_files:
+        TTS_QUEUE.put((agent, f"Saved {', '.join(os.path.basename(f) for f in saved_files)} to your Pafir Code folder."))
 
     handoff_target = ""
     hm = re.search(r"\[HANDOFF:\s*(pierre|pafir)\]", full_raw, re.IGNORECASE)
@@ -290,7 +368,8 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
         handoff_target = hm.group(1).lower()
 
     clean_display = strip_all_tags(full_raw)
-    return pose, expr, clean_display, handoff_target
+    return pose, expr, clean_display, handoff_target, saved_files
+
 def load_memory() -> dict:
     if os.path.exists(MEMORY_FILE):
         try:
@@ -304,6 +383,19 @@ def save_memory(mem: dict):
     with open(MEMORY_FILE, "w", encoding="utf-8") as f:
         json.dump(mem, f, indent=2, ensure_ascii=False)
 
+def get_project_tree_summary() -> str:
+    items = []
+    for root, dirs, files in os.walk(PROJECT_DIR):
+        dirs[:] = [d for d in dirs if d not in (".git", ".godot", "__pycache__", "Pierre", "Pafir", "AvatarStage", "Exports")]
+        rel_root = os.path.relpath(root, PROJECT_DIR)
+        for fn in files:
+            if fn.lower().endswith((".gd", ".tscn", ".tres", ".json", ".md", ".py")):
+                rel = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\", "/")
+                items.append(rel)
+        if len(items) >= 40:
+            break
+    return ("PROJECT FILES:\n" + "\n".join(f"- {x}" for x in items[:40])) if items else ""
+
 def load_persistent_context() -> str:
     blocks = []
     gdd_path = os.path.join(PROJECT_DIR, "GDD.md")
@@ -313,6 +405,9 @@ def load_persistent_context() -> str:
     if os.path.exists(NOTES_FILE):
         with open(NOTES_FILE, "r", encoding="utf-8-sig") as f:
             blocks.append(f"STUDIO NOTES:\n{f.read()}")
+    tree = get_project_tree_summary()
+    if tree:
+        blocks.append(tree)
     return ("\n\n" + "\n\n".join(blocks)) if blocks else ""
 
 def build_system_prompt(agent: str, cfg: dict) -> str:
@@ -321,12 +416,19 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
     poses, exprs = scan_assets(folder)
     pose_str = ", ".join(poses) if poses else "Relaxed, Explaining, Thinking"
     expr_str = ", ".join(exprs) if exprs else "Neutral, Happy, Thinking"
+    code_rule = ""
+    if agent == "pafir":
+        code_rule = (
+            "CODE EXPORT RULE (CRITICAL): Whenever writing or updating a script, put [FILE: filename.gd] right before the ```gdscript code block, "
+            "and include [CHANGES: concise summary of features added or bugs fixed] in your reply so it auto-saves with version tracking.\n"
+        )
     return (
         f"{acfg['system_prompt']}\n\n"
         f"AVATAR TAG RULE (CRITICAL): Start EVERY response with exactly ONE tag on its own prefix:\n"
         f"[POSE: <PoseName> | EXPR: <ExprName>]\n"
         f"Valid Poses: {pose_str}\n"
         f"Valid Expressions: {expr_str}\n"
+        f"{code_rule}"
         f"If Joey asks to hand off or switch to the other teammate, append [HANDOFF: pierre] or [HANDOFF: pafir] at the very end.\n"
         f"Never repeat or mention any tag inside your spoken text."
         f"{load_persistent_context()}"
@@ -380,6 +482,23 @@ def vad_mic_loop(whisper_model):
                         silence_time = 0.0
     except Exception as e:
         ui_log("error", f"[Mic Warning] {e}")
+
+def find_project_file(query_name: str) -> str:
+    clean = query_name.strip().strip('"').replace("\\", "/")
+    candidates = [
+        os.path.join(PROJECT_DIR, clean),
+        os.path.join(PROJECT_DIR, "Pafir Code", clean),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return c
+    target_base = os.path.basename(clean).lower()
+    for root, _, files in os.walk(PROJECT_DIR):
+        for fn in files:
+            if fn.lower() == target_base:
+                return os.path.join(root, fn)
+    return ""
+
 def main():
     global ACTIVE_AGENT, MIC_ENABLED, TTS_MUTED, PROJECT_DIR
     parser = argparse.ArgumentParser()
@@ -486,6 +605,25 @@ def main():
                 else:
                     ui_log("error", f">> Folder not found: {new_p}")
                 continue
+            elif user_text.startswith("/read "):
+                fpath = find_project_file(user_text[6:])
+                if not fpath:
+                    ui_log("error", f">> File not found: {user_text[6:]}")
+                    continue
+                with open(fpath, "r", encoding="utf-8-sig") as f:
+                    code_txt = f.read()
+                ACTIVE_AGENT = "pafir"
+                forced_heavy = True
+                user_text = f"Review this file ({os.path.basename(fpath)}):\n\n```gdscript\n{code_txt}\n```"
+                ui_log("system", f">> Loaded {os.path.basename(fpath)} into PAFIR's context.")
+            elif user_text == "/test":
+                try:
+                    res = subprocess.run(["godot", "--headless", "--path", PROJECT_DIR, "--check-only"], capture_output=True, text=True, timeout=25)
+                    out = (res.stdout + "\n" + res.stderr).strip() or "Godot syntax check passed with 0 errors!"
+                    ui_log("system", f">> [Godot Check]: {out[:400]}")
+                except Exception as e:
+                    ui_log("error", f">> Godot CLI check unavailable ({e}) — ensure Godot is in PATH.")
+                continue
             elif user_text == "/handoff":
                 if not mem.get("last_pierre_reply"):
                     ui_log("system", ">> Nothing from Pierre to hand off yet.")
@@ -502,9 +640,9 @@ def main():
             fast_model = "qwen2.5-coder:3b" if ("3b" in heavy_model or "7b" in heavy_model) else "qwen2.5-coder:7b"
             needs_heavy = forced_heavy or (
                 agent == "pafir" and (
-                    len(user_text) > 220
+                    len(user_text) > 200
                     or "```" in user_text
-                    or bool(re.search(r"\b(code|script|gdscript|function|class|shader|debug|bug|error|fix|implement|write|build|system|node|signal|physics)\b", user_text.lower()))
+                    or bool(re.search(r"\b(code|script|gdscript|stopwatch|timer|function|class|shader|debug|bug|error|fix|implement|write|build|system|node|signal|physics)\b", user_text.lower()))
                 )
             )
             model = heavy_model if needs_heavy else fast_model
@@ -523,12 +661,14 @@ def main():
             payload_msgs = [{"role": "system", "content": sys_prompt}] + mem[msg_key]
 
             try:
-                pose, expr, clean_reply, handoff_target = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
+                pose, expr, clean_reply, handoff_target, saved_files = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
                 mem[msg_key].append({"role": "assistant", "content": clean_reply})
                 if agent == "pierre":
                     mem["last_pierre_reply"] = clean_reply
                 save_memory(mem)
                 ui_log(agent, f"[{agent.upper()} | {pose}]: {clean_reply}")
+                for sf in saved_files:
+                    ui_log("system", f">> Saved versioned script: {sf}")
             except Exception as e:
                 handoff_target = ""
                 ui_log("error", f"[Error] {e}")
@@ -545,3 +685,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
