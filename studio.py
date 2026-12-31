@@ -6,10 +6,17 @@ import queue
 import re
 import threading
 import time
+import traceback
 import numpy as np
 import requests
 import sounddevice as sd
 import websockets
+
+# Ensure eSpeak-NG is on PATH before importing Kokoro (fixes fresh installs without reboot)
+for _esp in [r"C:\Program Files\eSpeak NG", r"C:\Program Files\eSpeak NG\bin", r"C:\Program Files (x86)\eSpeak NG"]:
+    if os.path.isdir(_esp) and _esp not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = _esp + os.pathsep + os.environ.get("PATH", "")
+
 from faster_whisper import WhisperModel
 from kokoro import KPipeline
 
@@ -22,6 +29,7 @@ NOTES_FILE = os.path.join(STUDIO_DIR, "STUDIO_NOTES.md")
 MAX_HISTORY_MESSAGES = 24
 KEEP_RECENT_MESSAGES = 12
 
+# Audio & VAD settings
 SAMPLE_RATE = 16000
 CHUNK_DURATION = 0.25
 SILENCE_TIMEOUT = 1.15
@@ -43,7 +51,6 @@ TTS_MUTED = False
 IS_SPEAKING = False
 ACTIVE_AGENT = "pierre"
 PROJECT_DIR = STUDIO_DIR
-
 def hard_shutdown():
     global IS_SPEAKING, MIC_ENABLED
     MIC_ENABLED = False
@@ -109,7 +116,6 @@ def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
             for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
         ])
     return poses, exprs
-
 def strip_all_tags(text: str) -> str:
     cleaned = re.sub(r"\[(?:POSE|EXPR|STATE):[^\]]*\]", "", text, flags=re.IGNORECASE)
     cleaned = re.sub(r"\b(?:POSE|EXPR|STATE)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
@@ -117,7 +123,7 @@ def strip_all_tags(text: str) -> str:
 
 def strip_for_speech(text: str) -> str:
     t = strip_all_tags(text)
-    t = re.sub(r"```[\s\S]*?```", " Code block written in terminal. ", t)
+    t = re.sub(r"```[\s\(\S\)]*?```", " Code block written in terminal. ", t)
     t = re.sub(r"`([^`]+)`", r"\1", t)
     t = re.sub(r"[#*_~>|]", "", t)
     return re.sub(r"\s+", " ", t).strip()
@@ -129,7 +135,7 @@ def tts_worker(kokoro_pipe, cfg: dict):
         if item is None:
             break
         agent, sentence = item
-        if TTS_MUTED or not sentence.strip():
+        if TTS_MUTED or kokoro_pipe is None or not sentence.strip():
             continue
         acfg = cfg[agent]
         voice_id = acfg.get("voice", "am_fenrir")
@@ -200,7 +206,6 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
 
     clean_display = strip_all_tags(full_raw)
     return pose, expr, clean_display
-
 def load_memory() -> dict:
     if os.path.exists(MEMORY_FILE):
         try:
@@ -243,6 +248,8 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
 
 def vad_mic_loop(whisper_model):
     global MIC_ENABLED
+    if whisper_model is None:
+        return
     chunk_samples = int(SAMPLE_RATE * CHUNK_DURATION)
     cal_chunks = []
     try:
@@ -296,17 +303,30 @@ def main():
     ACTIVE_AGENT = "pafir" if args.agent == "pafir" else "pierre"
 
     threading.Thread(target=start_ws_server, daemon=True).start()
-    cfg = load_config()
-    mem = load_memory()
-
-    kokoro_pipe = KPipeline(lang_code="a", device="cpu")
-    threading.Thread(target=tts_worker, args=(kokoro_pipe, cfg), daemon=True).start()
-
-    whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
-    threading.Thread(target=vad_mic_loop, args=(whisper_model,), daemon=True).start()
 
     while not CONNECTED_CLIENTS:
         time.sleep(0.1)
+
+    try:
+        cfg = load_config()
+        mem = load_memory()
+    except Exception as e:
+        ui_log("error", f"[Config Error] {e}")
+        return
+
+    kokoro_pipe = None
+    try:
+        kokoro_pipe = KPipeline(lang_code="a", device="cpu")
+        threading.Thread(target=tts_worker, args=(kokoro_pipe, cfg), daemon=True).start()
+    except Exception as e:
+        ui_log("error", f"[Voice Init Warning] {e}")
+
+    whisper_model = None
+    try:
+        whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+        threading.Thread(target=vad_mic_loop, args=(whisper_model,), daemon=True).start()
+    except Exception as e:
+        ui_log("error", f"[Whisper Init Warning] {e}")
 
     ui_log("system", f"=== STUDIO ONLINE ({ACTIVE_AGENT.upper()} active) ===")
     send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
