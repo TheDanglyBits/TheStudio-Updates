@@ -141,6 +141,22 @@ def scan_assets(agent_folder: str) -> tuple[list[str], list[str]]:
             for fn in os.listdir(e_dir) if fn.lower().endswith(".png")
         ])
     return poses, exprs
+MODEL_FALLBACK_CHAIN = {
+    "qwen2.5-coder:32b": "qwen2.5-coder:14b",
+    "qwen2.5-coder:14b": "qwen2.5-coder:7b",
+    "qwen2.5-coder:7b": "qwen2.5-coder:3b",
+}
+
+def persist_agent_model(agent: str, new_model: str):
+    try:
+        cfg = load_config()
+        if agent in cfg:
+            cfg[agent]["model"] = new_model
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
 def ensure_model_installed(model: str):
     if model in INSTALLED_MODELS_CACHE:
         return
@@ -198,49 +214,67 @@ def tts_worker(kokoro_pipe, cfg: dict):
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
 def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str]:
-    ensure_model_installed(model)
-    payload = {
-        "model": model,
-        "messages": messages,
-        "stream": True,
-        "options": {"num_ctx": num_ctx, "num_gpu": 99}
-    }
-    full_raw = ""
-    spoken_buffer = ""
-    header_parsed = False
-    pose, expr = "Relaxed", "Neutral"
+    while True:
+        ensure_model_installed(model)
+        payload = {
+            "model": model,
+            "messages": messages,
+            "stream": True,
+            "options": {"num_ctx": num_ctx, "num_gpu": 99}
+        }
+        full_raw = ""
+        spoken_buffer = ""
+        header_parsed = False
+        pose, expr = "Relaxed", "Neutral"
 
-    with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as resp:
-        resp.raise_for_status()
-        for line in resp.iter_lines():
-            if not line:
+        try:
+            with requests.post(OLLAMA_URL, json=payload, stream=True, timeout=300) as resp:
+                if resp.status_code == 500 and model in MODEL_FALLBACK_CHAIN:
+                    smaller = MODEL_FALLBACK_CHAIN[model]
+                    ui_log("system", f">> {model} exceeded GPU/RAM — stepping down to {smaller}...")
+                    persist_agent_model(agent, smaller)
+                    model = smaller
+                    continue
+                resp.raise_for_status()
+
+                for line in resp.iter_lines():
+                    if not line:
+                        continue
+                    chunk = json.loads(line.decode("utf-8"))
+                    token = chunk.get("message", {}).get("content", "")
+                    full_raw += token
+                    spoken_buffer += token
+
+                    if not header_parsed:
+                        m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\|\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
+                        if m:
+                            pose = m.group(1).strip()
+                            if m.group(2):
+                                expr = m.group(2).strip()
+                            header_parsed = True
+                            send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
+                            spoken_buffer = full_raw[m.end():]
+                        elif len(full_raw) > 80:
+                            header_parsed = True
+                            send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
+
+                    if header_parsed and "[" not in spoken_buffer:
+                        parts = re.split(r"(?<=[.!?])\s+", spoken_buffer)
+                        if len(parts) > 1:
+                            for complete_sent in parts[:-1]:
+                                clean_s = strip_for_speech(complete_sent)
+                                if clean_s:
+                                    TTS_QUEUE.put((agent, clean_s))
+                            spoken_buffer = parts[-1]
+            break
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 500 and model in MODEL_FALLBACK_CHAIN:
+                smaller = MODEL_FALLBACK_CHAIN[model]
+                ui_log("system", f">> {model} exceeded GPU/RAM — stepping down to {smaller}...")
+                persist_agent_model(agent, smaller)
+                model = smaller
                 continue
-            chunk = json.loads(line.decode("utf-8"))
-            token = chunk.get("message", {}).get("content", "")
-            full_raw += token
-            spoken_buffer += token
-
-            if not header_parsed:
-                m = re.search(r"\[POSE:\s*([A-Za-z0-9_]+)(?:\s*\|\s*EXPR:\s*([A-Za-z0-9_]+))?\]", full_raw, re.IGNORECASE)
-                if m:
-                    pose = m.group(1).strip()
-                    if m.group(2):
-                        expr = m.group(2).strip()
-                    header_parsed = True
-                    send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
-                    spoken_buffer = full_raw[m.end():]
-                elif len(full_raw) > 80:
-                    header_parsed = True
-                    send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
-
-            if header_parsed and "[" not in spoken_buffer:
-                parts = re.split(r"(?<=[.!?])\s+", spoken_buffer)
-                if len(parts) > 1:
-                    for complete_sent in parts[:-1]:
-                        clean_s = strip_for_speech(complete_sent)
-                        if clean_s:
-                            TTS_QUEUE.put((agent, clean_s))
-                    spoken_buffer = parts[-1]
+            raise
 
     if not header_parsed:
         send_ws({"type": "state", "agent": agent, "status": "speaking", "pose": pose, "expr": expr})
@@ -446,6 +480,7 @@ def main():
                 ui_log("system", ">> Handed off Pierre's spec to PAFIR...")
 
             ui_log("user", f"[Joey]: {user_text}")
+            cfg = load_config()
             agent = ACTIVE_AGENT
             model = cfg[agent]["model"]
             num_ctx = 8192 if agent == "pierre" else 16384
