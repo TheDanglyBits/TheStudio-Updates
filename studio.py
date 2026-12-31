@@ -10,7 +10,14 @@ import traceback
 import numpy as np
 import requests
 import sounddevice as sd
+import torch
 import websockets
+
+# Shim torch.jit.script for newer PyTorch builds so Kokoro/spacy loads cleanly
+if not hasattr(torch, "jit"):
+    torch.jit = type("jit", (), {})()
+if not hasattr(torch.jit, "script"):
+    torch.jit.script = lambda fn=None, *a, **kw: fn if fn is not None else (lambda f: f)
 
 # Ensure eSpeak-NG is on PATH before importing Kokoro (fixes fresh installs without reboot)
 for _esp in [r"C:\Program Files\eSpeak NG", r"C:\Program Files\eSpeak NG\bin", r"C:\Program Files (x86)\eSpeak NG"]:
@@ -158,7 +165,7 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
         "model": model,
         "messages": messages,
         "stream": True,
-        "options": {"num_ctx": num_ctx}
+        "options": {"num_ctx": num_ctx, "num_gpu": 99}
     }
     full_raw = ""
     spoken_buffer = ""
