@@ -428,6 +428,23 @@ def main():
                 ACTIVE_AGENT = "pafir"
                 user_text = f"Implement this locked-in spec from Pierre:\n\n{mem['last_pierre_reply']}"
                 ui_log("system", ">> Handed off Pierre's spec to PAFIR...")
+            if low in ("/min", "/minimize", "minimize", "minimize window", "hide window"):
+                try:
+                    u32 = ctypes.windll.user32
+                    cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+                    def _min_cb(hwnd, _):
+                        ln = u32.GetWindowTextLengthW(hwnd)
+                        if ln > 0:
+                            b = ctypes.create_unicode_buffer(ln + 1)
+                            u32.GetWindowTextW(hwnd, b, ln + 1)
+                            if "AvatarStage" in b.value or "TheStudio" in b.value:
+                                u32.ShowWindow(hwnd, 6)
+                        return True
+                    u32.EnumWindows(cb_t(_min_cb), 0)
+                    ui_log("system", ">> Minimized to taskbar (Mic still active!)")
+                except Exception:
+                    pass
+                continue
 
             ui_log("user", f"[Joey]: {user_text}")
             agent = ACTIVE_AGENT
