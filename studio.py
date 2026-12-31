@@ -384,7 +384,7 @@ def check_teammate_interjection(speaker: str, speaker_reply: str, cfg: dict):
     fast_m = "qwen2.5-coder:3b" if ("3b" in heavy_m or "7b" in heavy_m) else "qwen2.5-coder:7b"
     role_note = (
         "You are Pafir (Lead Godot Engineer) listening in. Pierre (Lead Designer) just pitched an idea to Joey. "
-        "ONLY chime in if Pierre's idea adds heavy coding scope, performance/architecture risk, or needs a quick technical reality check—or if you want to drop a witty 1-sentence engineer reaction. "
+        "ONLY chime in if Pierre's idea adds heavy coding scope, missing edge cases, or performance risk—or if you want to drop a witty 1-sentence engineer reaction. "
         "Otherwise reply with ONLY [PASS]. Keep any interjection to 1-2 punchy spoken sentences max."
         if other == "pafir" else
         "You are Pierre (Lead Game Designer) listening in. Pafir (Lead Engineer) just spoke to Joey. "
@@ -464,9 +464,9 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
     expr_str = ", ".join(exprs) if exprs else "Neutral, Happy, Thinking"
     if agent == "pierre":
         code_rule = (
-            "DESIGNER ROLE RULE (CRITICAL): NEVER write code, node trees, scripts, syntax, or math formulas. "
-            "Keep replies to 2-3 punchy spoken sentences: briefly confirm the requested features, "
-            "pitch 1 cool creative or game-feel suggestion when helpful, and if Joey asks to pass to Pafir, append [HANDOFF: pafir].\n"
+            "DESIGNER ROLE RULE (CRITICAL): NEVER write code, node names, or technical specs. "
+            "Reply in MAX 2 short spoken sentences: (1) confirm the features Joey asked for in plain words, "
+            "(2) pitch 1 fun creative or game-feel idea and ask if he wants it. Append [HANDOFF: pafir] ONLY when Joey says to send it to Pafir.\n"
         )
     else:
         code_rule = (
@@ -607,7 +607,12 @@ def main():
                 continue
 
             low = user_text.lower()
-            if low in ("/min", "/minimize", "minimize", "minimize window", "hide window"):
+            if low in ("/reset", "/clear", "clear memory", "new project", "reset memory"):
+                mem = {"pierre_summary": "", "pierre_messages": list(), "pafir_summary": "", "pafir_messages": list(), "last_pierre_reply": ""}
+                save_memory(mem)
+                ui_log("system", ">> Studio conversation memory cleared! Ready for a fresh topic.")
+                continue
+            elif low in ("/min", "/minimize", "minimize", "minimize window", "hide window"):
                 minimize_studio_window()
                 ui_log("system", ">> Minimized to taskbar (Mic still active!)")
                 continue
@@ -688,6 +693,8 @@ def main():
             cfg = load_config()
             agent = ACTIVE_AGENT
             heavy_model = cfg[agent]["model"]
+            if heavy_model == "qwen2.5-coder:32b":
+                heavy_model = "qwen2.5-coder:14b"
             fast_model = "qwen2.5-coder:3b" if ("3b" in heavy_model or "7b" in heavy_model) else "qwen2.5-coder:7b"
             needs_heavy = forced_heavy or (
                 agent == "pafir" and (
@@ -698,7 +705,7 @@ def main():
             )
             model = heavy_model if needs_heavy else fast_model
             num_ctx = 16384 if needs_heavy else 4096
-            max_tok = 160 if agent == "pierre" else -1
+            max_tok = 110 if agent == "pierre" else -1
             msg_key = f"{agent}_messages"
             sum_key = f"{agent}_summary"
 
