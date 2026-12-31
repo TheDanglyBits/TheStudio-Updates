@@ -178,8 +178,8 @@ def ensure_model_installed(model: str):
     ui_log("system", f">> {model} ready!")
 
 def strip_all_tags(text: str) -> str:
-    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE):[^\]]*\]", "", text, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\b(?:POSE|EXPR|STATE)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[(?:POSE|EXPR|STATE|HANDOFF):[^\]]*\]", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\b(?:POSE|EXPR|STATE|HANDOFF)\s*:\s*[A-Za-z0-9_]+\|?\d*\]?", "", cleaned, flags=re.IGNORECASE)
     return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 def strip_for_speech(text: str) -> str:
@@ -213,7 +213,7 @@ def tts_worker(kokoro_pipe, cfg: dict):
         finally:
             if TTS_QUEUE.empty():
                 IS_SPEAKING = False
-def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str]:
+def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int) -> tuple[str, str, str, str]:
     while True:
         ensure_model_installed(model)
         payload = {
@@ -283,8 +283,13 @@ def stream_ollama_and_speak(agent: str, model: str, messages: list, num_ctx: int
     if rem:
         TTS_QUEUE.put((agent, rem))
 
+    handoff_target = ""
+    hm = re.search(r"\[HANDOFF:\s*(pierre|pafir)\]", full_raw, re.IGNORECASE)
+    if hm:
+        handoff_target = hm.group(1).lower()
+
     clean_display = strip_all_tags(full_raw)
-    return pose, expr, clean_display
+    return pose, expr, clean_display, handoff_target
 def load_memory() -> dict:
     if os.path.exists(MEMORY_FILE):
         try:
@@ -321,7 +326,8 @@ def build_system_prompt(agent: str, cfg: dict) -> str:
         f"[POSE: <PoseName> | EXPR: <ExprName>]\n"
         f"Valid Poses: {pose_str}\n"
         f"Valid Expressions: {expr_str}\n"
-        f"Never repeat or mention the tag inside your spoken text."
+        f"If Joey asks to hand off or switch to the other teammate, append [HANDOFF: pierre] or [HANDOFF: pafir] at the very end.\n"
+        f"Never repeat or mention any tag inside your spoken text."
         f"{load_persistent_context()}"
     )
 
@@ -444,6 +450,13 @@ def main():
                 send_ws({"type": "state", "agent": "pierre", "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
                 ui_log("system", ">> Focus switched to PIERRE")
                 continue
+            elif re.search(r"\b(?:pass|hand|switch|give|bring|put|send)\b.*\b(pierre|pafir)\b", low) or re.search(r"\btalk to (pierre|pafir)\b", low):
+                target = re.search(r"\b(pierre|pafir)\b", low).group(1)
+                ACTIVE_AGENT = target
+                send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+                ui_log("system", f">> Handed off focus to {ACTIVE_AGENT.upper()}")
+                TTS_QUEUE.put((ACTIVE_AGENT, "I'm here, Joey. What's up?"))
+                continue
             elif re.match(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pafir[\s,:!?]", low):
                 ACTIVE_AGENT = "pafir"
                 user_text = re.sub(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pafir[\s,:!?]*", "", user_text, count=1, flags=re.IGNORECASE).strip() or "What's up?"
@@ -498,18 +511,25 @@ def main():
             payload_msgs = [{"role": "system", "content": sys_prompt}] + mem[msg_key]
 
             try:
-                pose, expr, clean_reply = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
+                pose, expr, clean_reply, handoff_target = stream_ollama_and_speak(agent, model, payload_msgs, num_ctx)
                 mem[msg_key].append({"role": "assistant", "content": clean_reply})
                 if agent == "pierre":
                     mem["last_pierre_reply"] = clean_reply
                 save_memory(mem)
                 ui_log(agent, f"[{agent.upper()} | {pose}]: {clean_reply}")
             except Exception as e:
+                handoff_target = ""
                 ui_log("error", f"[Error] {e}")
 
             while IS_SPEAKING or not TTS_QUEUE.empty():
                 time.sleep(0.1)
-            send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+
+            if handoff_target and handoff_target != agent:
+                ACTIVE_AGENT = handoff_target
+                send_ws({"type": "state", "agent": ACTIVE_AGENT, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+                ui_log("system", f">> {agent.upper()} handed control over to {ACTIVE_AGENT.upper()}")
+            else:
+                send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
 if __name__ == "__main__":
     main()
