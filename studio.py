@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import ctypes
 import json
 import os
 import queue
@@ -58,6 +59,28 @@ TTS_MUTED = False
 IS_SPEAKING = False
 ACTIVE_AGENT = "pierre"
 PROJECT_DIR = STUDIO_DIR
+def clear_always_on_top():
+    try:
+        user32 = ctypes.windll.user32
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        HWND_NOTOPMOST = -2
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+
+        def enum_cb(hwnd, _):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                if "AvatarStage" in buf.value or "TheStudio" in buf.value:
+                    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+    except Exception:
+        pass
+
 def hard_shutdown():
     global IS_SPEAKING, MIC_ENABLED
     MIC_ENABLED = False
@@ -314,6 +337,8 @@ def main():
     while not CONNECTED_CLIENTS:
         time.sleep(0.1)
 
+    clear_always_on_top()
+
     try:
         cfg = load_config()
         mem = load_memory()
@@ -357,6 +382,24 @@ def main():
             user_text = event.get("text", "").strip()
             if not user_text:
                 continue
+
+            low = user_text.lower()
+            if low in ("/pafir", "@pafir"):
+                ACTIVE_AGENT = "pafir"
+                send_ws({"type": "state", "agent": "pafir", "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+                ui_log("system", ">> Focus switched to PAFIR")
+                continue
+            elif low in ("/pierre", "@pierre"):
+                ACTIVE_AGENT = "pierre"
+                send_ws({"type": "state", "agent": "pierre", "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
+                ui_log("system", ">> Focus switched to PIERRE")
+                continue
+            elif re.match(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pafir[\s,:!?]", low):
+                ACTIVE_AGENT = "pafir"
+                user_text = re.sub(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pafir[\s,:!?]*", "", user_text, count=1, flags=re.IGNORECASE).strip() or "What's up?"
+            elif re.match(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pierre[\s,:!?]", low):
+                ACTIVE_AGENT = "pierre"
+                user_text = re.sub(r"^(?:hey\s+|yo\s+|ok\s+|okay\s+|@|/)?pierre[\s,:!?]*", "", user_text, count=1, flags=re.IGNORECASE).strip() or "What's up?"
 
             if user_text == "/mute":
                 TTS_MUTED = not TTS_MUTED
@@ -417,5 +460,5 @@ def main():
                 time.sleep(0.1)
             send_ws({"type": "state", "agent": agent, "status": "idle", "pose": "Relaxed", "expr": "Neutral"})
 
-if __name__ == "__main__":
-    main()
+            if __name__ == "__main__":
+            main()
